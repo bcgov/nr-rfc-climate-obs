@@ -148,7 +148,7 @@ data['datetime'] = data['datetime'].dt.strftime('%Y-%m-%dT%H:%M:%S')
 data = data.replace({pd.NA: None, np.nan: None})
 payload = data.to_dict(orient='records')
 
-base_url = "https://rfc-db.apps.silver.devops.gov.bc.ca"
+base_url = "https://rfc-db-dev.apps.silver.devops.gov.bc.ca"
 table_name = "fwx_raw"
 url = f"{base_url}/{table_name}"
 schema = "asp"
