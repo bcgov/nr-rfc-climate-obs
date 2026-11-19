@@ -2,6 +2,8 @@
 governments data mart.
 """
 
+import urllib.error
+import urllib.request
 import datetime
 import logging.config
 import os
@@ -21,6 +23,15 @@ def generate_token(role="web_user"):
         "iat": datetime.datetime.now(datetime.UTC)
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+def download_file(url, local_path):
+    try:
+        urllib.request.urlretrieve(url, local_path)
+        LOGGER.info(f"Downloaded file from {url} to {local_path}")
+    except urllib.error.URLError as e:
+        LOGGER.error(f"Failed to download file from {url}: {e.reason}")
+    except Exception as e:
+        LOGGER.error(f"An unexpected error occurred while downloading file from {url}: {str(e)}")
 
 # debug params
 # if os.path.exists('junk.csv'):
@@ -89,12 +100,12 @@ ostr_hrly_sync = remote_ostore_sync.PushProcessed(src_dir=local_hrly_path, ostor
 
 
 # don't bother doing anything if the data already exists in object storage
-if current_hour > 8 and not ostr_sync.ostore_file_exists(ostore_file_path):
+""" if current_hour > 8 and not ostr_sync.ostore_file_exists(ostore_file_path):
     # now get the data and store remotely
     fwx_api = main_fwx_api.WildfireAPI(end_date=end_date)
     fwx_api.get_all_stations_hourlies(local_file_path)
 
-    ostr_sync.sync()
+    ostr_sync.sync() """
 
 
 custom_atribes = [
@@ -125,14 +136,19 @@ custom_atribes = [
     ['', 'PRECIP_PLUVIO1_TOTAL', 0]
 ]
 # now get the data and store remotely
-fwx__hrly_api = main_fwx_api.WildfireAPI(start_date=hrly_start,end_date=hrly_end, download_atribute_config=custom_atribes)
-fwx__hrly_api.get_all_stations_hourlies(local_hrly_fpath, overwrite=True)
+#fwx__hrly_api = main_fwx_api.WildfireAPI(start_date=hrly_start,end_date=hrly_end, download_atribute_config=custom_atribes)
+#fwx__hrly_api.get_all_stations_hourlies(local_hrly_fpath, overwrite=True)
+
+url_base= "https://www.for.gov.bc.ca/ftp/HPR/external/!publish/BCWS_DATA_MART"
+dt = end_date
+download_url = f"{url_base}/{dt.strftime('%Y/%Y-%m-%d.csv')}"
+download_file(download_url, local_hrly_fpath)
 
 ostr_hrly_sync.sync(overwrite = True)
 
 JWT_SECRET = os.getenv("JWT_SECRET")
 token = generate_token()
-data = pd.read_csv(local_hrly_fpath)
+data = pd.read_csv(local_hrly_fpath, index_col=False)
 data = data.reset_index()[['STATION_CODE','DATE_TIME','HOURLY_TEMPERATURE','HOURLY_PRECIPITATION','HOURLY_RELATIVE_HUMIDITY', 'HOURLY_WIND_SPEED','HOURLY_WIND_DIRECTION']]
 data = data.rename(columns={'STATION_CODE':'station_code',
                             'DATE_TIME':'datetime',
@@ -142,10 +158,16 @@ data = data.rename(columns={'STATION_CODE':'station_code',
                             'HOURLY_WIND_SPEED':'ws',
                             'HOURLY_WIND_DIRECTION':'wd'})
 data['datetime'] = pd.to_datetime(data['datetime'], format='%Y%m%d%H')
-data['datetime'] = data['datetime'].dt.tz_localize('US/Pacific').dt.tz_convert('UTC')
+data['datetime'] = data['datetime'].dt.tz_localize('US/Pacific', ambiguous=False).dt.tz_convert('UTC')
 data['datetime'] = data['datetime'].dt.strftime('%Y-%m-%dT%H:%M:%S')
 
 data = data.replace({pd.NA: None, np.nan: None})
+data = (
+    data.assign(_na_count=data.iloc[:, 2:].isna().sum(axis=1))
+      .sort_values('_na_count', kind='mergesort')
+      .drop_duplicates(subset=data.columns[:2], keep='first')
+      .drop(columns='_na_count')
+)
 payload = data.to_dict(orient='records')
 
 base_url = "https://rfc-db-dev.apps.silver.devops.gov.bc.ca"
