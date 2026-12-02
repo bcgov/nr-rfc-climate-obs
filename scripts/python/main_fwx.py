@@ -143,6 +143,7 @@ url_base= "https://www.for.gov.bc.ca/ftp/HPR/external/!publish/BCWS_DATA_MART"
 dt = end_date
 download_url = f"{url_base}/{dt.strftime('%Y/%Y-%m-%d.csv')}"
 download_file(download_url, local_hrly_fpath)
+#csv_file = main_fwx_api.build_hourly_csv(end_date.date() - datetime.timedelta(days=1), output_dir=os.path.dirname(local_hrly_fpath))
 
 ostr_hrly_sync.sync(overwrite = True)
 
@@ -171,7 +172,7 @@ data = (
 payload = data.to_dict(orient='records')
 
 base_url = "https://rfc-db-dev.apps.silver.devops.gov.bc.ca"
-table_name = "fwx_raw"
+table_name = "wx_raw_fwx"
 url = f"{base_url}/{table_name}"
 schema = "asp"
 
