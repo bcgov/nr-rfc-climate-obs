@@ -415,7 +415,7 @@ class data_config():
         #Save temperature/precip dataframes as csv files and send to object store:
         df_to_objstore(output,output_obj,self.onprem)
 
-    def post_to_db(self, date, token):
+    def post_to_db(self, date, table_name, token):
         dt_txt = date.strftime('%Y%m%d')
         all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
         data = objstore_to_df(all_data_objpath,self.onprem)
@@ -436,7 +436,7 @@ class data_config():
         payload = data.to_dict(orient='records')
 
         base_url = "https://rfc-db-dev.apps.silver.devops.gov.bc.ca"
-        table_name = "eccc_raw"
+        #table_name = "eccc_raw"
         url = f"{base_url}/{table_name}"
         schema = "asp"
 
@@ -606,5 +606,6 @@ if __name__ == '__main__':
     # for current_date in dates:
     #     ECCC.post_to_db(current_date, token)
     for date in date_range:
-        ECCC.post_to_db(date, token)
+        ECCC.post_to_db(date, "wx_raw_eccc", token)
+        CRD.post_to_db(date, "wx_raw_crd", token)
     sys.exit(0)
