@@ -24,6 +24,9 @@ logging.config.fileConfig(log_config_path, disable_existing_loggers=False)
 LOGGER = logging.getLogger(__name__)
 LOGGER.info(f"starting {__name__}")
 
+# Preserve the existing fixed UTC-7 timestamps in hourly files.
+BC_TZ = pytz.FixedOffset(-420)
+
 def isnumber(x):
     try:
         if str(float(x)) != 'nan':
@@ -110,6 +113,22 @@ def retrieve_xml_values(xml_file,var_names):
                 output.loc[0,child.attrib['name']] = child.attrib['value']
     return output
 
+def station_metadata_from_root(root):
+    values = {
+        child.attrib['name']: child.attrib['value']
+        for child in root.iter()
+        if 'name' in child.attrib and 'value' in child.attrib
+    }
+    return {
+        'station_code': values['stn_id'],
+        'name': values['stn_nam'],
+        'agency': values['data_pvdr'],
+        'network': values['data_pvdr'],
+        'latitude': float(values['lat']),
+        'longitude': float(values['long']),
+        'elevation': float(values['stn_elev']),
+    }
+
 def url_exists(url):
     """
     Checks if a URL exists by sending a HEAD request.
@@ -157,6 +176,64 @@ def get_directory_contents(dir_url):
     except requests.RequestException:
         return None
 
+def get_station_codes(dir_url):
+    """Return station directory names from a DataMart directory index."""
+    contents = get_directory_contents(dir_url)
+    if contents is None:
+        raise RuntimeError(f"Unable to retrieve station directory: {dir_url}")
+
+    station_codes = sorted(
+        link.rstrip('/')
+        for link in contents
+        if link.rstrip('/').isdigit()
+    )
+    if not station_codes:
+        raise ValueError(f"No station directories found at {dir_url}")
+    return station_codes
+
+def fetch_station_metadata(url_template, date_str, station_codes):
+    """Fetch one available XML per station to collect metadata even for cached data."""
+    stations = {}
+    for station_code in station_codes:
+        station_dir_url = os.path.join(
+            url_template.format(date_str=date_str),
+            station_code,
+            '',
+        )
+        contents = get_directory_contents(station_dir_url)
+        if contents is None:
+            raise RuntimeError(f"Unable to retrieve station files: {station_dir_url}")
+
+        xml_files = sorted(filename for filename in contents if filename.endswith('.xml'))
+        if not xml_files:
+            LOGGER.warning(f"No XML station metadata available at {station_dir_url}")
+            continue
+
+        response = requests.get(os.path.join(station_dir_url, xml_files[-1]), timeout=10)
+        response.raise_for_status()
+        station = station_metadata_from_root(ET.fromstring(response.content))
+        stations[station['station_code']] = station
+    return stations
+
+def get_existing_station_codes(station_codes, token):
+    if not station_codes:
+        return set()
+
+    url = "https://rfc-db-dev.apps.silver.devops.gov.bc.ca/stations"
+    response = requests.get(
+        url,
+        params={
+            "select": "station_code",
+            "station_code": f"in.({','.join(station_codes)})",
+        },
+        headers={
+            "Accept-Profile": "asp",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    response.raise_for_status()
+    return {station['station_code'] for station in response.json()}
+
 def get_progressive_segments(url):
     """Breaks down a URL into structural components for validation."""
     parsed = urlparse(url)
@@ -165,7 +242,16 @@ def get_progressive_segments(url):
     return parsed.scheme, parsed.netloc, segments, filename
 
 class data_config():
-    def __init__(self, objfolder, onprem, stn_list, src_stn_list, url_template, fname_template, var_names):
+    def __init__(
+        self,
+        objfolder,
+        onprem,
+        stn_list,
+        src_stn_list,
+        url_template,
+        fname_template,
+        var_names,
+    ):
         self.objfolder = objfolder
         self.onprem = onprem
         self.stn_list = stn_list
@@ -173,6 +259,7 @@ class data_config():
         self.url_template = url_template
         self.fname_template = fname_template
         self.var_names = var_names
+        self.station_metadata = {}
 
     def update_data(self, date):
             default_date_format = '%Y%m%d'
@@ -182,7 +269,7 @@ class data_config():
             #Conver dt_range to UTC since data on datamart is in UTC:
             #Limit dt_range_utc to < current time so that it is not trying to grab non-existant data:
             #dt_range_utc = dt_range[0:date.hour+1] + datetime.timedelta(hours=8)
-            dt_range_utc = dt_range[0:date.hour+1].tz_localize('America/Vancouver').tz_convert(pytz.utc)
+            dt_range_utc = dt_range[0:date.hour+1].tz_localize(BC_TZ).tz_convert(pytz.utc)
 
             all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
             if self.onprem == False:
@@ -212,7 +299,7 @@ class data_config():
             valid_combinations = set(output[unread_mask].index)
 
             for stn, dt, (priority, fname) in itertools.product(stn_download_list, dt_range_utc, enumerate(self.fname_template)):
-                dt_pacific = dt.tz_convert('America/Vancouver').replace(tzinfo=None)
+                dt_pacific = dt.tz_convert(BC_TZ).replace(tzinfo=None)
                 if (stn, dt_pacific) not in valid_combinations:
                     continue
                 dt_str = dt.strftime('%Y-%m-%d-%H00')
@@ -311,7 +398,7 @@ class data_config():
         #Conver dt_range to UTC since data on datamart is in UTC:
         #Limit dt_range_utc to < current time so that it is not trying to grab non-existant data:
         #dt_range_utc = dt_range[0:date.hour+1] + datetime.timedelta(hours=8)
-        dt_range_utc = dt_range[0:date.hour+1].tz_localize('America/Vancouver').tz_convert(pytz.utc)
+        dt_range_utc = dt_range[0:date.hour+1].tz_localize(BC_TZ).tz_convert(pytz.utc)
 
         all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
         if self.onprem == False:
@@ -339,7 +426,7 @@ class data_config():
         valid_url_list = list()
         skip_date = list()
         for dt in dt_range_utc:
-            dt_pacific = dt.tz_convert('America/Vancouver').replace(tzinfo=None)
+            dt_pacific = dt.tz_convert(BC_TZ).replace(tzinfo=None)
             dt_str = dt.strftime('%Y-%m-%d-%H00')
             if dt.day in skip_date:
                 LOGGER.info(f"Skipping {dt_str}")
@@ -415,7 +502,7 @@ class data_config():
         #Save temperature/precip dataframes as csv files and send to object store:
         df_to_objstore(output,output_obj,self.onprem)
 
-    def post_to_db(self, date, table_name, token):
+    def post_to_db(self, date, table_name, token, strip_station_prefix=True):
         dt_txt = date.strftime('%Y%m%d')
         all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
         data = objstore_to_df(all_data_objpath,self.onprem)
@@ -425,11 +512,11 @@ class data_config():
                                     'air_temp':'ta',
                                     'pcpn_amt_pst1hr':'pc',
                                     'f_read':'f_read'})
-        data['station_code'] = data['station_code'].str[1:]
-        #data['datetime'] = data['datetime'].dt.tz_localize('US/Pacific').dt.tz_convert('UTC')
-        data['datetime'] = data['datetime'].dt.tz_localize('Etc/GMT+7').dt.tz_convert('UTC')
+        if strip_station_prefix:
+            data['station_code'] = data['station_code'].str[1:]
+        data['datetime'] = data['datetime'].dt.tz_localize(BC_TZ).dt.tz_convert(pytz.utc)
 
-        data['datetime'] = data['datetime'].dt.strftime('%Y-%m-%dT%H:%M:%S')
+        data['datetime'] = data['datetime'].dt.strftime('%Y-%m-%dT%H:%M:%SZ')
         data['ta'] = pd.to_numeric(data['ta'], errors='coerce')
         data['pc'] = pd.to_numeric(data['pc'], errors='coerce')
         data = data.replace({pd.NA: None, np.nan: None})
@@ -455,6 +542,34 @@ class data_config():
             else:
                 print(f"Error {response.status_code}: {response.text}")
 
+    def post_stations_to_db(self, token):
+        if not self.station_metadata:
+            return
+
+        base_url = "https://rfc-db-dev.apps.silver.devops.gov.bc.ca"
+        url = f"{base_url}/stations"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept-Profile": "asp",
+            "Content-Profile": "asp",
+            "Authorization": f"Bearer {token}",
+        }
+        existing_codes = get_existing_station_codes(
+            list(self.station_metadata),
+            token,
+        )
+        new_stations = [
+            station
+            for station_code, station in self.station_metadata.items()
+            if station_code not in existing_codes
+        ]
+        if not new_stations:
+            return
+
+        headers["Prefer"] = "resolution=ignore-duplicates"
+        response = requests.post(url, json=new_stations, headers=headers)
+        response.raise_for_status()
+
     def upsert_to_db(self, date):
         dt_txt = date.strftime('%Y%m%d')
         all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
@@ -467,8 +582,8 @@ class data_config():
                                         'pcpn_amt_pst1hr':'pc'})
         output = output[['station_code','datetime','ta','pc']]
         output['station_code'] = output['station_code'].str[1:]
-        output['datetime'] = output['datetime'].dt.tz_localize('US/Pacific').dt.tz_convert('UTC')
-        output['datetime'] = output['datetime'].dt.strftime('%Y-%m-%dT%H:%M:%S')
+        output['datetime'] = output['datetime'].dt.tz_localize(BC_TZ).dt.tz_convert(pytz.utc)
+        output['datetime'] = output['datetime'].dt.strftime('%Y-%m-%dT%H:%M:%SZ')
         output = output.replace({pd.NA: None, np.nan: None})
         payload = output.to_dict(orient='records')
 
@@ -525,9 +640,8 @@ if __name__ == '__main__':
     # default is to use today's date
     days_back = int(os.getenv('DEFAULT_DAYS_FROM_PRESENT', 0))
     #days_back = 1
-    #Github actions runs in UTC, convert to PST for script to work in github:
-    tz = pytz.timezone('America/Vancouver')
-    current_date = datetime.datetime.now(tz)- datetime.timedelta(days=days_back)
+    # Keep download windows on the fixed UTC-7 clock used by existing files.
+    current_date = datetime.datetime.now(BC_TZ)- datetime.timedelta(days=days_back)
     LOGGER.info(f"Current datetime is {current_date.strftime('%Y%m%d %H:%M')}")
     #current_date = datetime.datetime.now() - datetime.timedelta(days=days_back)
     #If downloading past days, set hour to 23 so entire day is downloaded (scripts only attempts download up to current hour for present day):
@@ -585,6 +699,80 @@ if __name__ == '__main__':
     CRD.write_data(current_date,objpath,'air_temp','TA')
     CRD.write_data(current_date,objpath,'pcpn_amt_pst1hr','PC')
 
+    JWT_SECRET = os.getenv("JWT_SECRET")
+    token = generate_token()
+
+    tran_objfolder = 'RFC_DATA/tran_wx/parquet/'
+    tran_fname_template = ['{stn}/{dt_str}-bc-tran-{stn}-AUTO-swob.xml']
+    tran_var_names = ['air_temp','pcpn_amt_pst1hr']
+    tran_url_templates = [
+        'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/'
+        'swob-ml/partners/bc-tran/{date_str}/',
+        'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/'
+        'swob-ml/partners/bc-tran/{date_str}/',
+    ]
+    tran_dt_range = pd.date_range(
+        start=current_date.strftime('%Y/%m/%d 00:00'),
+        end=current_date.strftime('%Y/%m/%d 23:00'),
+        freq='h',
+    )[0:current_date.hour + 1].tz_localize(BC_TZ).tz_convert(pytz.utc)
+    tran_date_strs = sorted(set(tran_dt_range.strftime('%Y%m%d')))
+    for tran_url_template in tran_url_templates:
+        try:
+            tran_stations_by_date = {
+                date_str: get_station_codes(
+                    tran_url_template.format(date_str=date_str)
+                )
+                for date_str in tran_date_strs
+            }
+            tran_stn_list = sorted({
+                station_code
+                for station_codes in tran_stations_by_date.values()
+                for station_code in station_codes
+            })
+            TRAN = data_config(
+                tran_objfolder,
+                False,
+                tran_stn_list,
+                tran_stn_list,
+                tran_url_template,
+                tran_fname_template,
+                tran_var_names,
+            )
+            missing_station_codes = set(tran_stn_list) - get_existing_station_codes(
+                tran_stn_list,
+                token,
+            )
+            for date_str, station_codes in tran_stations_by_date.items():
+                station_codes_to_fetch = [
+                    station_code
+                    for station_code in station_codes
+                    if station_code in missing_station_codes
+                ]
+                station_metadata = fetch_station_metadata(
+                    tran_url_template,
+                    date_str,
+                    station_codes_to_fetch,
+                )
+                TRAN.station_metadata.update(station_metadata)
+                missing_station_codes.difference_update(station_metadata)
+            if missing_station_codes:
+                LOGGER.warning(
+                    "No XML metadata found for TRAN stations: "
+                    f"{sorted(missing_station_codes)}"
+                )
+            break
+        except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
+            LOGGER.warning(f"Failed to initialize TRAN from {tran_url_template}: {e}")
+    else:
+        raise RuntimeError("Unable to initialize TRAN from either DataMart directory")
+
+    TRAN.update_data(current_date)
+
+    objpath = 'RFC_DATA/tran_wx/csv/'
+    TRAN.write_data(current_date,objpath,'air_temp','TA')
+    TRAN.write_data(current_date,objpath,'pcpn_amt_pst1hr','PC')
+
     missing_date_list = ECCC.check_for_missing_data(current_date)
     objpath = 'RFC_DATA/ECCC/hourly/csv/'
     for dt in missing_date_list:
@@ -597,9 +785,6 @@ if __name__ == '__main__':
     date_range = [current_date]
     #date_range = pd.date_range(start = current_date - pd.Timedelta(days=141), end = current_date - pd.Timedelta(days=30), freq = 'd')
 
-    JWT_SECRET = os.getenv("JWT_SECRET")
-    # Use it in your request
-    token = generate_token()
     # dates = pd.date_range(start='2026-05-01', end='2026-05-19', freq='D')
     # url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
     # ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names)
@@ -607,5 +792,7 @@ if __name__ == '__main__':
     #     ECCC.post_to_db(current_date, token)
     for date in date_range:
         ECCC.post_to_db(date, "wx_raw_eccc", token)
-        CRD.post_to_db(date, "wx_raw_crd", token)
+        CRD.post_to_db(date, "wx_raw_crd", token, strip_station_prefix=False)
+        TRAN.post_stations_to_db(token)
+        TRAN.post_to_db(date, "wx_raw_tran", token, strip_station_prefix=False)
     sys.exit(0)
