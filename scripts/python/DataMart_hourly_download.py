@@ -251,14 +251,18 @@ class data_config():
         url_template,
         fname_template,
         var_names,
+        csv_obj_path=None,
+        csv_varnames=None
     ):
         self.objfolder = objfolder
+        self.csv_obj_path = csv_obj_path
         self.onprem = onprem
         self.stn_list = stn_list
         self.src_stn_list = src_stn_list
         self.url_template = url_template
         self.fname_template = fname_template
         self.var_names = var_names
+        self.csv_varnames = csv_varnames
         self.station_metadata = {}
 
     def update_data(self, date):
@@ -483,24 +487,27 @@ class data_config():
         #ostore.put_object(local_path=local_data_fpath, ostore_path=all_data_objpath)
         df_to_objstore(output, all_data_objpath, self.onprem)
 
-    def write_data(self,date,objpath,src_varname,out_varname):
-        dt_txt = date.strftime('%Y%m%d')
-        all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
-        #Reformat data for each variable into their own dataframes:
-        data = objstore_to_df(all_data_objpath,self.onprem)
-        output = data.loc[:,src_varname].unstack(0)[self.src_stn_list]
+    def write_data(self,date):
+        if self.csv_obj_path is not None and self.csv_varnames is not None:
+            objpath = self.csv_obj_path
+            for src_varname, out_varname in self.csv_varnames.items():
+                dt_txt = date.strftime('%Y%m%d')
+                all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
+                #Reformat data for each variable into their own dataframes:
+                data = objstore_to_df(all_data_objpath,self.onprem)
+                output = data.loc[:,src_varname].unstack(0)[self.src_stn_list]
 
-        #Remove non-numeric (and nan) values:
-        output[~output.map(isnumber)] = ''
+                #Remove non-numeric (and nan) values:
+                output[~output.map(isnumber)] = ''
 
-        #Set local and object store filepaths:
-        output_obj = os.path.join(objpath,f'{out_varname}_{dt_txt}.csv')
+                #Set local and object store filepaths:
+                output_obj = os.path.join(objpath,f'{out_varname}_{dt_txt}.csv')
 
-        #Rename station names (for when our desired station names differ from source files):
-        output.columns = self.stn_list
+                #Rename station names (for when our desired station names differ from source files):
+                output.columns = self.stn_list
 
-        #Save temperature/precip dataframes as csv files and send to object store:
-        df_to_objstore(output,output_obj,self.onprem)
+                #Save temperature/precip dataframes as csv files and send to object store:
+                df_to_objstore(output,output_obj,self.onprem)
 
     def post_to_db(self, date, table_name, token, strip_station_prefix=True):
         dt_txt = date.strftime('%Y%m%d')
@@ -648,6 +655,9 @@ if __name__ == '__main__':
     if days_back>0:
         current_date = current_date.replace(hour=23)
 
+    csv_var_mapping = {
+        'air_temp': 'TA',
+        'pcpn_amt_pst1hr': 'PC',}
     #Grab list of stations to download data for from object store:
     #This is the updated station list for ClimateOBS
     stn_list_local = 'raw_data/ECCC_stationlist.csv'
@@ -663,46 +673,56 @@ if __name__ == '__main__':
     #List of variables to grab data for:
     var_names = ['air_temp','avg_air_temp_pst1hr','pcpn_amt_pst1hr']
     objfolder = 'RFC_DATA/ECCC/hourly/parquet/'
-
+    eccc_objpath = 'RFC_DATA/ECCC/hourly/csv/'
     #try downloading from hpfx first. If this fails, then try downloading from dd.weather.gc.ca:
-    try:
-        url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
-        LOGGER.info(f"Trying ECCC download from {url_template}:")
-        ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names)
-        ECCC.update_data(current_date)
-    except:
-        url_template = 'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
-        LOGGER.info(f"Download failed. Trying ECCC download from {url_template}:")
-        ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names)
-        ECCC.update_data(current_date)
+    eccc_url_templates = [
+                'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/',
+                'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
+            ]
+    for url_template in eccc_url_templates:
+        try:
+            LOGGER.info(f"Trying ECCC download from {url_template}:")
+            ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names,eccc_objpath,csv_var_mapping)
+            ECCC.update_data(current_date)
+            ECCC.write_data(current_date)
+            break
+        except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
+                    LOGGER.warning(f"Failed to initialize ECCC from {url_template}: {e}")
 
-    objpath = 'RFC_DATA/ECCC/hourly/csv/'
-    ECCC.write_data(current_date,objpath,'air_temp','TA')
-    ECCC.write_data(current_date,objpath,'pcpn_amt_pst1hr','PC')
+
+
 
     crd_objfolder = 'RFC_DATA/CRD/parquet/'
+    crd_objpath = 'RFC_DATA/CRD/csv/'
     crd_stn_list = ['fw001','fw003','fw004','fw005','fw006','fw007','fw008','fw009','hy031']
     crd_fname_template = ['{stn}/{dt_str}-bc-crd-{stn}-{stn}-AUTO-swob.xml']
     crd_var_names = ['air_temp','pcpn_amt_pst1hr']
-    try:
-        crd_url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/partners/bc-crd/{date_str}/'
-        LOGGER.info(f"Trying CRD download from {crd_url_template}:")
-        CRD = data_config(crd_objfolder,False,crd_stn_list,crd_stn_list,crd_url_template,crd_fname_template,crd_var_names)
-        CRD.update_data(current_date)
-    except:
-        crd_url_template = 'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/swob-ml/partners/bc-crd/{date_str}/'
-        LOGGER.info(f"Download failed. Trying CRD download from {url_template}:")
-        CRD = data_config(crd_objfolder,False,crd_stn_list,crd_stn_list,crd_url_template,crd_fname_template,crd_var_names)
-        CRD.update_data(current_date)
-
-    objpath = 'RFC_DATA/CRD/csv/'
-    CRD.write_data(current_date,objpath,'air_temp','TA')
-    CRD.write_data(current_date,objpath,'pcpn_amt_pst1hr','PC')
+    crd_url_templates = [
+            'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/partners/bc-crd/{date_str}/',
+            'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/swob-ml/partners/bc-crd/{date_str}/'
+        ]
+    for crd_url_template in crd_url_templates:
+        try:
+            LOGGER.info(f"Trying CRD download from {crd_url_template}:")
+            CRD = data_config(crd_objfolder,False,crd_stn_list,crd_stn_list,crd_url_template,crd_fname_template,crd_var_names,crd_objpath,csv_var_mapping)
+            CRD.update_data(current_date)
+            CRD.write_data(current_date)
+            break
+        except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
+                    LOGGER.warning(f"Failed to initialize CRD from {crd_url_template}: {e}")
 
     JWT_SECRET = os.getenv("JWT_SECRET")
     token = generate_token()
 
+    # station_metadata = fetch_station_metadata(
+    #                     crd_url_template,
+    #                     current_date.strftime('%Y%m%d'),
+    #                     crd_stn_list,
+    #                 )
+    # CRD.station_metadata.update(station_metadata)
+
     tran_objfolder = 'RFC_DATA/tran_wx/parquet/'
+    tran_objpath = 'RFC_DATA/tran_wx/csv/'
     tran_fname_template = ['{stn}/{dt_str}-bc-tran-{stn}-AUTO-swob.xml']
     tran_var_names = ['air_temp','pcpn_amt_pst1hr']
     tran_url_templates = [
@@ -738,6 +758,8 @@ if __name__ == '__main__':
                 tran_url_template,
                 tran_fname_template,
                 tran_var_names,
+                tran_objpath,
+                csv_var_mapping
             )
             missing_station_codes = set(tran_stn_list) - get_existing_station_codes(
                 tran_stn_list,
@@ -761,29 +783,26 @@ if __name__ == '__main__':
                     "No XML metadata found for TRAN stations: "
                     f"{sorted(missing_station_codes)}"
                 )
+            TRAN.update_data(current_date)
+            TRAN.write_data(current_date)
             break
         except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
             LOGGER.warning(f"Failed to initialize TRAN from {tran_url_template}: {e}")
     else:
-        raise RuntimeError("Unable to initialize TRAN from either DataMart directory")
+        LOGGER.warning("Unable to initialize TRAN from either DataMart directory")
 
-    TRAN.update_data(current_date)
+    config_list = [ECCC,CRD,TRAN]
+    for config in config_list:
+        missing_date_list = config.check_for_missing_data(current_date)
+        for dt in missing_date_list:
+            config.update_data(dt)
+            config.write_data(dt)
 
-    objpath = 'RFC_DATA/tran_wx/csv/'
-    TRAN.write_data(current_date,objpath,'air_temp','TA')
-    TRAN.write_data(current_date,objpath,'pcpn_amt_pst1hr','PC')
-
-    missing_date_list = ECCC.check_for_missing_data(current_date)
-    objpath = 'RFC_DATA/ECCC/hourly/csv/'
-    for dt in missing_date_list:
-        ECCC.update_data(dt)
-        ECCC.write_data(dt,objpath,'air_temp','TA')
-        ECCC.write_data(dt,objpath,'pcpn_amt_pst1hr','PC')
 
     #url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
     #ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names)
-    date_range = [current_date]
-    #date_range = pd.date_range(start = current_date - pd.Timedelta(days=141), end = current_date - pd.Timedelta(days=30), freq = 'd')
+    #date_range = [current_date]
+    date_range = pd.date_range(start = current_date - pd.Timedelta(days=0), end = current_date - pd.Timedelta(days=1), freq = 'd')
 
     # dates = pd.date_range(start='2026-05-01', end='2026-05-19', freq='D')
     # url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
