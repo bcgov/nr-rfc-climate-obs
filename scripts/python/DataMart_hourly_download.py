@@ -495,7 +495,7 @@ class data_config():
                 all_data_objpath = os.path.join(self.objfolder,f'{dt_txt}.parquet')
                 #Reformat data for each variable into their own dataframes:
                 data = objstore_to_df(all_data_objpath,self.onprem)
-                output = data.loc[:,src_varname].unstack(0)[self.src_stn_list]
+                output = data.loc[:,src_varname].unstack(0).reindex(columns=self.src_stn_list)
 
                 #Remove non-numeric (and nan) values:
                 output[~output.map(isnumber)] = ''
@@ -802,7 +802,7 @@ if __name__ == '__main__':
     #url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
     #ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names)
     #date_range = [current_date]
-    date_range = pd.date_range(start = current_date - pd.Timedelta(days=0), end = current_date - pd.Timedelta(days=1), freq = 'd')
+    date_range = pd.date_range(start = current_date - pd.Timedelta(days=1), end = current_date - pd.Timedelta(days=0), freq = 'd')
 
     # dates = pd.date_range(start='2026-05-01', end='2026-05-19', freq='D')
     # url_template = 'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/{date_str}/'
