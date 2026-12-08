@@ -658,6 +658,7 @@ if __name__ == '__main__':
     csv_var_mapping = {
         'air_temp': 'TA',
         'pcpn_amt_pst1hr': 'PC',}
+    config_list = []
     #Grab list of stations to download data for from object store:
     #This is the updated station list for ClimateOBS
     stn_list_local = 'raw_data/ECCC_stationlist.csv'
@@ -685,6 +686,7 @@ if __name__ == '__main__':
             ECCC = data_config(objfolder,False,stn_list,src_stn_list,url_template,fname_template,var_names,eccc_objpath,csv_var_mapping)
             ECCC.update_data(current_date)
             ECCC.write_data(current_date)
+            config_list.append(ECCC)
             break
         except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
                     LOGGER.warning(f"Failed to initialize ECCC from {url_template}: {e}")
@@ -707,6 +709,7 @@ if __name__ == '__main__':
             CRD = data_config(crd_objfolder,False,crd_stn_list,crd_stn_list,crd_url_template,crd_fname_template,crd_var_names,crd_objpath,csv_var_mapping)
             CRD.update_data(current_date)
             CRD.write_data(current_date)
+            config_list.append(CRD)
             break
         except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
                     LOGGER.warning(f"Failed to initialize CRD from {crd_url_template}: {e}")
@@ -785,13 +788,13 @@ if __name__ == '__main__':
                 )
             TRAN.update_data(current_date)
             TRAN.write_data(current_date)
+            config_list.append(TRAN)
             break
         except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
             LOGGER.warning(f"Failed to initialize TRAN from {tran_url_template}: {e}")
     else:
         LOGGER.warning("Unable to initialize TRAN from either DataMart directory")
 
-    config_list = [ECCC,CRD,TRAN]
     for config in config_list:
         missing_date_list = config.check_for_missing_data(current_date)
         for dt in missing_date_list:
