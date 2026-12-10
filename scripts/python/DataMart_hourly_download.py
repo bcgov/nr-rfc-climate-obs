@@ -692,8 +692,6 @@ if __name__ == '__main__':
                     LOGGER.warning(f"Failed to initialize ECCC from {url_template}: {e}")
 
 
-
-
     crd_objfolder = 'RFC_DATA/CRD/parquet/'
     crd_objpath = 'RFC_DATA/CRD/csv/'
     crd_stn_list = ['fw001','fw003','fw004','fw005','fw006','fw007','fw008','fw009','hy031']
@@ -786,6 +784,7 @@ if __name__ == '__main__':
                     "No XML metadata found for TRAN stations: "
                     f"{sorted(missing_station_codes)}"
                 )
+            TRAN.post_stations_to_db(token)
             TRAN.update_data(current_date)
             TRAN.write_data(current_date)
             config_list.append(TRAN)
@@ -794,6 +793,34 @@ if __name__ == '__main__':
             LOGGER.warning(f"Failed to initialize TRAN from {tran_url_template}: {e}")
     else:
         LOGGER.warning("Unable to initialize TRAN from either DataMart directory")
+
+    bchydro_objfolder = 'RFC_DATA/BCHYDRO/parquet/'
+    bchydro_objpath = 'RFC_DATA/BCHYDRO/csv/'
+    bchydro_stn_list = ['alm', 'bck', 'chw', 'clo', 'cmx', 'cdw', 'cqm2', 'cru2', 'dai',
+                        'dcd2', 'dbc2', 'ash', 'ygs', 'gld2', 'gol2', 'hur2', 'jht',
+                        'pka', 'qin2', 'rec', 'sbd2', 'shh', 'stv', 'tns', 'uce']
+    bchydro_fname_template = ['{stn}/{dt_str}-bc-hydro-{stn}-AUTO-swob.xml']
+    bchydro_var_names = ['air_temp','pcpn_amt_pst1hr']
+    bchydro_url_templates = [
+            'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/swob-ml/partners/bc-hydro/{date_str}/',
+            'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/swob-ml/partners/bc-hydro/{date_str}/'
+        ]
+    for bchydro_url_template in bchydro_url_templates:
+        try:
+            LOGGER.info(f"Trying Bchydro download from {bchydro_url_template}:")
+            Bchydro = data_config(bchydro_objfolder,False,bchydro_stn_list,bchydro_stn_list,bchydro_url_template,bchydro_fname_template,bchydro_var_names,bchydro_objpath,csv_var_mapping)
+            Bchydro.update_data(current_date)
+            Bchydro.write_data(current_date)
+            config_list.append(Bchydro)
+            break
+        except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
+                    LOGGER.warning(f"Failed to initialize Bchydro from {bchydro_url_template}: {e}")
+
+    # station_metadata = fetch_station_metadata(
+    #                     bchydro_url_template,
+    #                     current_date.strftime('%Y%m%d'),
+    #                     bchydro_stn_list,
+    #                 )
 
     for config in config_list:
         missing_date_list = config.check_for_missing_data(current_date)
@@ -815,6 +842,6 @@ if __name__ == '__main__':
     for date in date_range:
         ECCC.post_to_db(date, "wx_raw_eccc", token)
         CRD.post_to_db(date, "wx_raw_crd", token, strip_station_prefix=False)
-        TRAN.post_stations_to_db(token)
         TRAN.post_to_db(date, "wx_raw_tran", token, strip_station_prefix=False)
+        Bchydro.post_to_db(date, "wx_raw_bchydro", token, strip_station_prefix=False)
     sys.exit(0)
