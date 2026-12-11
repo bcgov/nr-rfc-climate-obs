@@ -95,12 +95,16 @@ def df_to_objstore(df, objpath, onprem=False):
         os.remove(local_path)
 
 def generate_token(role="web_user"):
+    secret = os.getenv("JWT_SECRET")
+    if not secret:
+        raise RuntimeError("JWT_SECRET environment variable is required")
+
     payload = {
         "role": role,
         "exp": datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1),
         "iat": datetime.datetime.now(datetime.UTC)
     }
-    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+    return jwt.encode(payload, secret, algorithm="HS256")
 
 #Search for desired variables in xml file, grab associated values:
 def retrieve_xml_values(xml_file,var_names):
@@ -252,7 +256,7 @@ class data_config():
         fname_template,
         var_names,
         csv_obj_path=None,
-        csv_varnames=None
+        csv_varnames=None,
     ):
         self.objfolder = objfolder
         self.csv_obj_path = csv_obj_path
@@ -264,6 +268,57 @@ class data_config():
         self.var_names = var_names
         self.csv_varnames = csv_varnames
         self.station_metadata = {}
+
+    def update_metadata(self, metadata_date=None):
+        if metadata_date is None:
+            raise ValueError("metadata_date must be set before updating station metadata")
+
+        dt_range = pd.date_range(
+            start=metadata_date.strftime('%Y/%m/%d 00:00'),
+            end=metadata_date.strftime('%Y/%m/%d 23:00'),
+            freq='h',
+        )[0:metadata_date.hour + 1].tz_localize(BC_TZ).tz_convert(pytz.utc)
+        date_strs = sorted(set(dt_range.strftime('%Y%m%d')))
+        stations_by_date = {
+            date_str: get_station_codes(
+                self.url_template.format(date_str=date_str)
+            )
+            for date_str in date_strs
+        }
+
+        self.stn_list = sorted({
+            station_code
+            for station_codes in stations_by_date.values()
+            for station_code in station_codes
+        })
+        self.src_stn_list = self.stn_list
+        self.station_metadata = {}
+
+        token = generate_token()
+        missing_station_codes = set(self.stn_list) - get_existing_station_codes(
+            self.stn_list,
+            token,
+        )
+        for date_str, station_codes in stations_by_date.items():
+            station_codes_to_fetch = [
+                station_code
+                for station_code in station_codes
+                if station_code in missing_station_codes
+            ]
+            station_metadata = fetch_station_metadata(
+                self.url_template,
+                date_str,
+                station_codes_to_fetch,
+            )
+            self.station_metadata.update(station_metadata)
+            missing_station_codes.difference_update(station_metadata)
+
+        if missing_station_codes:
+            LOGGER.warning(
+                "No XML metadata found for stations: "
+                f"{sorted(missing_station_codes)}"
+            )
+        self.post_stations_to_db(token)
 
     def update_data(self, date):
             default_date_format = '%Y%m%d'
@@ -712,15 +767,14 @@ if __name__ == '__main__':
         except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
                     LOGGER.warning(f"Failed to initialize CRD from {crd_url_template}: {e}")
 
-    JWT_SECRET = os.getenv("JWT_SECRET")
-    token = generate_token()
-
     # station_metadata = fetch_station_metadata(
     #                     crd_url_template,
     #                     current_date.strftime('%Y%m%d'),
     #                     crd_stn_list,
     #                 )
     # CRD.station_metadata.update(station_metadata)
+
+    token = generate_token()
 
     tran_objfolder = 'RFC_DATA/tran_wx/parquet/'
     tran_objpath = 'RFC_DATA/tran_wx/csv/'
@@ -732,59 +786,20 @@ if __name__ == '__main__':
         'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/'
         'swob-ml/partners/bc-tran/{date_str}/',
     ]
-    tran_dt_range = pd.date_range(
-        start=current_date.strftime('%Y/%m/%d 00:00'),
-        end=current_date.strftime('%Y/%m/%d 23:00'),
-        freq='h',
-    )[0:current_date.hour + 1].tz_localize(BC_TZ).tz_convert(pytz.utc)
-    tran_date_strs = sorted(set(tran_dt_range.strftime('%Y%m%d')))
     for tran_url_template in tran_url_templates:
         try:
-            tran_stations_by_date = {
-                date_str: get_station_codes(
-                    tran_url_template.format(date_str=date_str)
-                )
-                for date_str in tran_date_strs
-            }
-            tran_stn_list = sorted({
-                station_code
-                for station_codes in tran_stations_by_date.values()
-                for station_code in station_codes
-            })
             TRAN = data_config(
                 tran_objfolder,
                 False,
-                tran_stn_list,
-                tran_stn_list,
+                [],
+                [],
                 tran_url_template,
                 tran_fname_template,
                 tran_var_names,
                 tran_objpath,
-                csv_var_mapping
+                csv_var_mapping,
             )
-            missing_station_codes = set(tran_stn_list) - get_existing_station_codes(
-                tran_stn_list,
-                token,
-            )
-            for date_str, station_codes in tran_stations_by_date.items():
-                station_codes_to_fetch = [
-                    station_code
-                    for station_code in station_codes
-                    if station_code in missing_station_codes
-                ]
-                station_metadata = fetch_station_metadata(
-                    tran_url_template,
-                    date_str,
-                    station_codes_to_fetch,
-                )
-                TRAN.station_metadata.update(station_metadata)
-                missing_station_codes.difference_update(station_metadata)
-            if missing_station_codes:
-                LOGGER.warning(
-                    "No XML metadata found for TRAN stations: "
-                    f"{sorted(missing_station_codes)}"
-                )
-            TRAN.post_stations_to_db(token)
+            TRAN.update_metadata(current_date)
             TRAN.update_data(current_date)
             TRAN.write_data(current_date)
             config_list.append(TRAN)
@@ -821,6 +836,43 @@ if __name__ == '__main__':
     #                     current_date.strftime('%Y%m%d'),
     #                     bchydro_stn_list,
     #                 )
+
+    fwx_url_templates = [
+            'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/'
+            'swob-ml/partners/bc-forestry/{date_str}/',
+            'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/'
+            'swob-ml/partners/bc-forestry/{date_str}/',
+        ]
+    fwx_objfolder = 'RFC_DATA/wildfire_wx/parquet/'
+    fwx_objpath = 'RFC_DATA/wildfire_wx/csv/'
+    fwx_fname_template = ['{stn}/{dt_str}-bc-wmb-{stn}-AUTO-swob.xml']
+    fwx_var_names = ['air_temp','pcpn_amt_pst1hr']
+    fwx_url_templates = [
+                'http://hpfx.collab.science.gc.ca/{date_str}/WXO-DD/observations/'
+                'swob-ml/partners/bc-forestry/{date_str}/',
+                'https://dd.weather.gc.ca/{date_str}/WXO-DD/observations/'
+                'swob-ml/partners/bc-forestry/{date_str}/',
+            ]
+    for fwx_url_template in fwx_url_templates:
+        try:
+            FWX = data_config(
+                fwx_objfolder,
+                False,
+                [],
+                [],
+                fwx_url_template,
+                fwx_fname_template,
+                fwx_var_names,
+                fwx_objpath,
+                csv_var_mapping,
+            )
+            FWX.update_metadata(current_date)
+            break
+        except (RuntimeError, ValueError, requests.exceptions.RequestException) as e:
+            LOGGER.warning(f"Failed to initialize FWX from {fwx_url_template}: {e}")
+    else:
+        LOGGER.warning("Unable to initialize FWX from either DataMart directory")
+
 
     for config in config_list:
         missing_date_list = config.check_for_missing_data(current_date)
